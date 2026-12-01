@@ -162,11 +162,11 @@ export function apply(ctx, config = {}) {
   //
   // 演变（值得记一笔）：
   //   2026-10-29 —— 用户发现 AI 回复到一半被打断，于是忙时消息全部进队列、等 turn/end 补发。
-  //   2026-10-30 —— 另一种情况暴露了：AI 跑长任务（好几分钟）时主人发消息，
+  //   2026-10-30 —— 另一种情况暴露了：AI 跑长任务（好几分钟）时老大发消息，
   //                 队列要等任务结束才放行，等于**长任务期间彻底失联**。
   //
   // 现在的做法：忙时也照常投递。DSH 的 steer 插到最近的 step 边界，
-  // 不会中断正在执行的工具调用，只是让模型在下一步看到"主人又说话了"。
+  // 不会中断正在执行的工具调用，只是让模型在下一步看到"老大又说话了"。
   // 于是 turn/start / end 只剩下一个用途：让唤醒提示带上"你现在正忙"的措辞。
   //
   // ⚠️ turn/end 丢失会让会话一直显示"忙"（只是措辞问题，不影响投递），
@@ -364,7 +364,7 @@ const SETTINGS_FIELDS = [
   { key: 'enabled', label: '总开关', type: 'bool', help: '关掉后完全不连接协议端' },
   { key: 'observeOnly', label: '观察模式', type: 'bool', help: '只收消息、不唤醒任何会话' },
   { key: 'selfId', label: '自己的 QQ 号', type: 'text', help: '留空则用协议端报上来的账号；防自激靠它' },
-  { key: 'ownerId', label: '主人的 QQ 号', type: 'text', help: '这个人说话一定唤醒' },
+  { key: 'ownerId', label: '老大的 QQ 号', type: 'text', help: '这个人说话一定唤醒' },
   {
     key: 'bindingSessionId',
     label: '绑定的 DSH 会话',

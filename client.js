@@ -230,7 +230,7 @@ window.__ModuleLoader__.load({
       // 过滤已渲染的字段。两个 group 同时匹配同一个 key → 那个字段会渲染两遍。
       const groups = [
         { title: '开关', match: (key) => key === 'enabled' || key === 'observeOnly' },
-        // 身份：谁是机器人、谁是主人、怎么叫它
+        // 身份：谁是机器人、谁是老大、怎么叫它
         {
           title: '身份',
           match: (key) => key === 'selfId' || key === 'ownerId' || key === 'names',

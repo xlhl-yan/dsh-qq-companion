@@ -61,7 +61,7 @@ npm install --save link:/绝对路径/dsh-qq-companion
 | SnowLuma 地址 | HTTP 端点，如 `http://127.0.0.1:3000` |
 | Access Token | SnowLuma 配置里的 `accessToken` |
 | 自己的 QQ 号 | 机器人账号 |
-| 主人的 QQ 号 | 谁的消息一定要唤醒 |
+| 老大的 QQ 号 | 谁的消息一定要唤醒 |
 | 绑定 | `private:<QQ号>` → DSH 会话 id |
 
 保存即生效，连接地址变更会自动重连。

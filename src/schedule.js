@@ -136,7 +136,7 @@ function clampHour(value, fallback) {
  * 判断某个排期是否"过期太久、不该补醒"。
  *
  * 场景：电脑休眠一夜，醒来时 `nextAt` 已经过期 8 小时。此时若直接触发，
- * 等于早上开机突然被叫一声 —— 而主人根本没在等。
+ * 等于早上开机突然被叫一声 —— 而老大根本没在等。
  *
  * @param {number} nextAt - 排定的时间戳
  * @param {number} now - 当前
