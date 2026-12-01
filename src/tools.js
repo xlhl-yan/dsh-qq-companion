@@ -425,9 +425,59 @@ export function createQQTools(runtime) {
         return { ok: true, key, ...info };
       },
     },
+    {
+      name: 'qq_set_next_wake',
+      description:
+        '自己决定下次什么时候再主动来找主人。' +
+        '▸ 什么时候用：你被主动唤醒后，发现主人明显在忙、没空理你（他上一条消息在说忙、' +
+        '或者你说话后他没回），就把下次苏醒推迟到更合适的时间，别按固定间隔又来打扰。' +
+        '▸ 只生效一次：到那个时间醒来之后，自动恢复正常的固定间隔，除非你再调一次。' +
+        '▸ 上限 12 小时（720 分钟），超了按 720 算。' +
+        '▸ 主人中途主动说话时，这个设定自动作废（他回来了，就不用等了）。' +
+        '▸ 只在私聊、且配了绑定的会话上有效；不调用就是按设置里的固定间隔走。',
+      parameters: {
+        type: 'object',
+        properties: {
+          key: { type: 'string', description: KEY_DESCRIPTION },
+          minutes: {
+            type: 'number',
+            description: '多少分钟后再来。1 ~ 720（12 小时）。填 90 就是 90 分钟后。',
+          },
+          reason: {
+            type: 'string',
+            description: '一句话说明为什么推后（如"主人说在开会"），只进日志方便回查。',
+          },
+        },
+        required: ['minutes'],
+      },
+      output: {
+        schema: {
+          type: 'object',
+          properties: {
+            ok: { type: 'boolean' },
+            why: { type: 'string' },
+            nextAt: { type: 'number' },
+            nextInMinutes: { type: 'number' },
+            reason: { type: 'string' },
+          },
+        },
+        render: renderJson,
+      },
+      async execute(args) {
+        // key 可省略（只有 1 个绑定时用不着填），reason 可省略。
+        return runtime.setNextWake(
+          String(args?.key ?? '').trim(),
+          Number(args?.minutes),
+          String(args?.reason ?? '').trim(),
+        );
+      },
+    },
     // qq_end_conversation 已删除（2026-11-19 用户拍板）：
     // 主动苏醒的排期现在由 session/event 的 turn/end 自动重排 —— 每轮对话
     // 结束必然发生一次，不需要 Agent 记得调。留着一个"永远不会被触发所以
     // 看不出对错"的工具，比删掉更危险。
+    //
+    // 注意 qq_set_next_wake 和它不是一回事：那个是"从现在起再算一遍固定间隔"
+    // （turn/end 已经代劳），这个是"指定一个具体时间点"（turn/end 给不了）。
   ];
 }

@@ -98,6 +98,14 @@ const DEFAULT_WAKE = {
  */
 const BUSY_LEASE_MS = 15 * 60 * 1000;
 
+/**
+ * AI 自己能把下次苏醒推迟多久 —— **12 小时，写死**（用户 2026-12-01 定的）。
+ *
+ * 不放进配置：这是个安全边界不是口味。放开了迟早会出现"我明天再来"然后
+ * 静默一整天，而那时候用户已经忘了自己允许过。
+ */
+const AI_DEFER_MAX_MINUTES = 12 * 60;
+
 export class QQCompanionRuntime {
   constructor({ config = {}, log = () => {} } = {}) {
     this.config = config;
@@ -397,6 +405,22 @@ export class QQCompanionRuntime {
     // #proactiveAttempt 里的 proactiveQuietSec（默认 120 秒）照样能挡住
     // "消息刚进来就被主动苏醒打断"。
 
+    // 主人主动说话了 → AI 之前指定的「晚点再来」该作废了。
+    //
+    // 场景：AI 说「你在忙，我 90 分钟后再来」→ 你 10 分钟后主动找它。
+    // 这时它就该恢复正常节奏，而不是傻等剩下 80 分钟。
+    //
+    // **只清标记、不删条目、也不重排**：删了的话这轮 turn 还没结束就进入
+    // "没有排期"状态，#wakePollTick 会按 init 立刻重排一个 —— 可能马上就醒。
+    // 保留条目、交给 turn/end 去重排（那时已经是正常间隔了）。
+    {
+      const sched = this.wakeSchedule.get(conv.key);
+      if (sched?.source === 'ai') {
+        this.wakeSchedule.set(conv.key, { ...sched, source: '' });
+        this.log(`⏰ ${conv.key} 主人说话了，作废 AI 指定的苏醒时间（等 turn/end 恢复正常间隔）`);
+      }
+    }
+
     // ⚠️ 如果有长轮询在等，这条消息**已经直接交给它了** —— agent 会带着这批消息
     // 在同一次工具调用里继续跑。此时再安排缓冲期唤醒 = 把同一批消息叫醒两次，
     // 表现就是「发一条消息，它回两遍」（2026-10-29 用户实测）。
@@ -597,6 +621,9 @@ export class QQCompanionRuntime {
           nextAt,
           intervalSec: Number(row?.intervalSec) || 0,
           reason: typeof row?.reason === 'string' ? row.reason : '',
+          // AI 自己指定的时间要跨重启保住 —— 否则重启一次"我 90 分钟后再来"
+          // 就退化成 45 分钟，等于没设。
+          source: typeof row?.source === 'string' ? row.source : '',
         });
         restored += 1;
       }
@@ -1135,6 +1162,78 @@ export class QQCompanionRuntime {
   }
 
   /**
+   * AI 自己指定下次苏醒时间 —— 「我知道你在忙，我晚点再来」。
+   *
+   * 2026-12-01 用户提的需求：「有时候忙起来很难对唤醒做出回应，AI 助手也知道
+   * 很忙，没办法回应，但是唤醒的频率是固定的，没办法自动去设定下一次唤醒」。
+   *
+   * **一次有效期**（用户原话「这个工具调用只有一次有效期」）：
+   *   · 设定时打 `source: 'ai'` 标记，`noteTurnEnd` 看到它会**跳过重排**
+   *     （否则这轮 turn 一结束，45 分钟的自动排期立刻把它覆盖掉）
+   *   · 到点醒来后走 `#reschedule`，写出不带 source 的新对象 → 标记自然消失，
+   *     恢复普通间隔
+   *   · 主人中途主动说话 → `#handleEvent` 清掉标记（他回来了，"晚点再来"就过时了）
+   *
+   * @param {string} key - `private:<QQ 号>`；留空用第一个绑定的私聊
+   * @param {number} minutes - 多少分钟后；1 ~ 720（超出按 720 算）
+   * @param {string} [reason] - 一句话，只进日志
+   * @returns 无损 JSON（不能有 undefined）
+   */
+  setNextWake(key, minutes, reason = '') {
+    const wanted = String(key ?? '').trim();
+    const target = wanted !== '' ? wanted : (this.#proactiveKeys()[0] ?? '');
+    if (target === '') {
+      return { ok: false, why: '没有配绑定的私聊会话', nextAt: 0, nextInMinutes: 0, reason: '' };
+    }
+    if (!/^private:\d+$/.test(target)) {
+      return { ok: false, why: '只支持私聊会话（形如 private:12345678）', nextAt: 0, nextInMinutes: 0, reason: '' };
+    }
+    if (!this.#proactiveKeys().includes(target)) {
+      return { ok: false, why: '这个会话没有配绑定，主动苏醒不作用于它', nextAt: 0, nextInMinutes: 0, reason: '' };
+    }
+
+    const wake = this.effectiveWake(target);
+    if (wake.proactive === false) {
+      return { ok: false, why: '主动苏醒已关闭（wake.proactive = false）', nextAt: 0, nextInMinutes: 0, reason: '' };
+    }
+
+    const n = Number(minutes);
+    if (!Number.isFinite(n) || n < 1) {
+      return { ok: false, why: '分钟数必须是 ≥ 1 的数字', nextAt: 0, nextInMinutes: 0, reason: '' };
+    }
+    const capped = Math.min(Math.round(n), AI_DEFER_MAX_MINUTES);
+
+    const now = Date.now();
+    // 静默窗口是硬约束，AI 也不能越过它 —— 说"90 分钟后"如果落在夜里，
+    // 仍然顺延到活跃窗口开始。返回值里会给实际时间，AI 能看到这个顺延。
+    const nextAt = skipQuietWindow(now + capped * 60_000, wake.activeStartHour, wake.activeEndHour);
+    const actualMin = Math.max(0, Math.round((nextAt - now) / 60000));
+    const tail = String(reason ?? '').trim().slice(0, 80);
+
+    this.wakeSchedule.set(target, {
+      nextAt,
+      intervalSec: Math.round((nextAt - now) / 1000),
+      reason: tail === '' ? 'ai' : `ai:${tail}`,
+      source: 'ai',
+    });
+    this.#saveState(true);
+
+    this.log(
+      `⏰ ${target} AI 指定下次苏醒 ${actualMin} 分钟后` +
+        `${capped !== Math.round(n) ? `（原本要 ${Math.round(n)} 分钟，已按 12 小时上限截断）` : ''}` +
+        `${tail === '' ? '' : `（${tail}）`}`,
+    );
+
+    return {
+      ok: true,
+      why: '',
+      nextAt,
+      nextInMinutes: actualMin,
+      reason: tail,
+    };
+  }
+
+  /**
    * 重算并落盘某个会话的下次主动苏醒时间。
    *
    * @param {string} key
@@ -1270,6 +1369,18 @@ export class QQCompanionRuntime {
       if (String(row?.sessionId ?? '').trim() !== id) continue;
       // 主动苏醒关着就不建排期（等开关打开时 #wakePollTick 会 init 一个）
       if (this.effectiveWake(key).proactive === false) continue;
+
+      // AI 自己指定过时间、而且还没到 → **不要覆盖它**。
+      //
+      // 这是「AI 说 90 分钟后再来」能生效的前提：否则 14:01 这轮 turn 一结束，
+      // 45 分钟的自动排期立刻把 15:30 改成 14:46，AI 的话就白说了。
+      // 到点醒来之后 #reschedule 会写出不带 source 的新对象，标记自然消失。
+      const sched = this.wakeSchedule.get(key);
+      if (sched?.source === 'ai' && Number(sched.nextAt) > now) {
+        this.log(`⏰ ${key} 保留 AI 指定的苏醒时间（还差 ${Math.round((sched.nextAt - now) / 60000)} 分钟），本轮不重排`);
+        continue;
+      }
+
       this.#reschedule(key, now, { reason: 'turn-end' });
       touched += 1;
     }
