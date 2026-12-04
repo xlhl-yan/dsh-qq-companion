@@ -30,6 +30,41 @@ function renderJson(_args, value) {
 }
 
 /**
+ * 探测「一个字符串其实是 JSON 数组字符串」并解包。
+ *
+ * 2026-12-04 报告里的失败 2 就是这个：
+ * ```json
+ * "sent": [{ "text": "[\"行，那就试水一个月…\", \"到时候我提醒你记一笔…\"]" }]
+ * ```
+ * 上游某一层把**已经是数组**的值又 `JSON.stringify` 了一次（或反过来），
+ * 插件收到的是一个字符串。原来的代码把它当单条文本发出去，SnowLuma 那边
+ * 再解析成消息段数组 → 报 `message segment array entries must be objects`。
+ *
+ * 只在**看起来像 JSON 数组**时才尝试解析，不做无边界的猜测：
+ * 必须 `[` 开头、`]` 结尾、能 parse 成**全是字符串的数组**。
+ *
+ * @param {string} text
+ * @returns {string[] | null} 解出来的数组；不像就不动，返回 null
+ */
+export function unwrapJsonArrayString(text) {
+  const s = String(text ?? '').trim();
+  if (s.length < 4) return null;
+  if (!s.startsWith('[') || !s.endsWith(']')) return null;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(s);
+  } catch {
+    // 像但坏了（比如失败 1 那种裸中文）→ 交给调用方按单条发，不强行猜
+    return null;
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+  if (!parsed.every((item) => typeof item === 'string')) return null;
+  const cleaned = parsed.map((item) => item.trim()).filter((item) => item !== '');
+  return cleaned.length > 0 ? cleaned : null;
+}
+
+/**
  * 宽容地把 `messages` 参数收成一个字符串数组 —— **写错了要能指出错在哪**。
  *
  * 2026-12-04 用户报：「模型调用参数老写错，一写错对话就断了」。
@@ -40,13 +75,11 @@ function renderJson(_args, value) {
  * ```
  * 参数名写成 `message`（单数）时 `args.messages` 是 `undefined` → 变成 `['']` →
  * `sendText` 里 `if (!one) continue` 把它跳过 → 返回 `{ok:false, sent:[]}`，
- * **而且没有任何 error**。模型只看到"发送失败"，不知道是参数名写错了，
- * 于是要么重试同样的错，要么放弃 —— 对话就这么断了。
+ * **而且没有任何 error**。模型只看到"发送失败"，不知道是参数名写错了。
  *
- * 所以这里做三件事：
- *   ① 认几个常见别名（`message` / `text` / `content` / `msgs`）
- *   ② 逐条校验类型，非字符串（数字、对象、null）要**明确说**是哪一条
- *   ③ 什么都不合法时返回可操作的报错，告诉模型应该怎么写
+ * 而「数组被多序列化一层」那个失败会走到另一条更坏的路上：字符串原样发出去，
+ * 变成一条内容是 `["a","b"]` 的消息 —— 对方会看到一个 JSON 字面量。
+ * 所以字符串形态要单独探测一次（见 `unwrapJsonArrayString`）。
  *
  * @param {object} args - 工具收到的原始参数
  * @returns {{ ok: true, messages: string[], notes: string[] } | { ok: false, error: string }}
@@ -82,7 +115,24 @@ export function normalizeMessages(args) {
   if (Array.isArray(raw)) {
     list = raw;
   } else if (typeof raw === 'string') {
-    list = [raw];
+    // 「数组被多序列化一层」的解包：字符串形态先探测一次
+    const unwrapped = unwrapJsonArrayString(raw);
+    if (unwrapped !== null) {
+      list = unwrapped;
+      notes.push(
+        `messages 收到的是 JSON 数组字符串（被多包了一层），已自动解包成 ${unwrapped.length} 条`,
+      );
+    } else {
+      // ⚠️ 形如 `["a","b` 这种**残缺**的 JSON 数组，最需要说清楚 ——
+      // 报告里的失败 1 就是这种（引号都没了），它看起来像数组但其实坏了。
+      if (raw.trim().startsWith('[')) {
+        notes.push(
+          'messages 以 "[" 开头但解析不成字符串数组（可能是引号丢失或内容被截断）。' +
+            '这次按单条文本发送；如果你本想连发，请传真正的数组而不是 JSON 字符串。',
+        );
+      }
+      list = [raw];
+    }
   } else if (typeof raw === 'number' || typeof raw === 'boolean') {
     // 有人会传 123 —— 当成字符串用比报错友好，但要说明
     list = [String(raw)];
@@ -150,6 +200,8 @@ export function createQQTools(runtime) {
         '**参数名就是 `messages`（复数）**：只发一句传字符串 `"你好"`，' +
         '想连发几句传数组 `["第一句","第二句"]`（对方看到多个气泡，比连续调用多次更像真人）。\n' +
         '不要用空格在一个元素里假装停顿 —— 那是假分条；也不要把几句话拼成一个元素。\n' +
+        '**含引号/反斜杠/换行的内容要正确转义**，否则整次调用会因 JSON 不合法被丢弃' +
+        '（那种失败你看不到返回值，只能从界面红字发现）。\n' +
         '返回值里 ok 表示「全部成功」，要看每一条的结果用 sent。',
       parameters: {
         type: 'object',
