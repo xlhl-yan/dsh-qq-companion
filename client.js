@@ -56,6 +56,10 @@ window.__ModuleLoader__.load({
 .qqc-saveState { font-size: 12px; opacity: .65; margin-top: 14px; min-height: 18px; }
 .qqc-saveState.ok { color: #2e9e5b; opacity: 1; }
 .qqc-saveState.err { color: #d9534f; opacity: 1; }
+.qqc-saveState.info { color: var(--dsh-accent, #4b8bf5); opacity: 1; }
+.qqc-reconnect { flex: 0 0 auto; margin-left: auto; padding: 3px 11px; font-size: 11.5px; font-family: inherit; border-radius: 6px; cursor: pointer; border: 1px solid var(--dsh-border-default, rgba(128,128,128,.32)); background: transparent; color: inherit; }
+.qqc-reconnect:hover:not(:disabled) { border-color: var(--dsh-accent, #4b8bf5); color: var(--dsh-accent, #4b8bf5); }
+.qqc-reconnect:disabled { opacity: .5; cursor: default; }
 `
 
     /** 样式只注入一次（卸载时移除）。 */
@@ -256,12 +260,58 @@ window.__ModuleLoader__.load({
       const statusText = statusOk
         ? `协议端已连接${status.ws ? `（WS ${status.ws}）` : ''}${status.online === false ? ' · QQ 未在线' : ''}`
         : `未连接：${status.error || '协议端点未就绪'}`
+
+      // 手动重连。
+      //
+      // 2026-12-04 用户需求：启动 DSH 时 SnowLuma 连接失败就没有补救手段，只能重启整个 DSH。
+      // 场景很常见：SnowLuma 比 DSH 起得晚，或者中途崩了又起来 —— WS 首次连不上时
+      // 不会自己一直重试（指数退避只管"连上之后又断开"）。
+      //
+      // 按钮**只调一个 POST action，不改任何配置**，所以放状态行旁边最顺手：
+      // 看到红点就在它旁边点一下。
+      const [reconnecting, setReconnecting] = React.useState(false)
+      const doReconnect = React.useCallback(async () => {
+        if (reconnecting) return
+        setReconnecting(true)
+        setMessage({ kind: 'info', text: '正在重连…' })
+        try {
+          const res = await fetch(CONFIG_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'reconnect' }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`)
+          setPayload(data)
+          if (data.reconnected) {
+            setMessage({ kind: 'ok', text: '重连成功' })
+          } else {
+            setMessage({ kind: 'err', text: `重连失败：${data.reconnectError || '未知原因'}` })
+          }
+        } catch (error) {
+          setMessage({ kind: 'err', text: `重连失败：${String(error?.message ?? error)}` })
+        } finally {
+          setReconnecting(false)
+        }
+      }, [reconnecting])
+
       const statusNode = h(
         'div',
         { className: 'qqc-status' },
         h('span', { className: `qqc-statusDot ${statusOk ? 'ok' : 'err'}` }, '●'),
         h('span', null, statusText),
         status.stats ? h('span', { className: 'qqc-statusMeta' }, `已收 ${status.stats.received ?? 0} 条`) : null,
+        h(
+          'button',
+          {
+            className: 'qqc-reconnect',
+            type: 'button',
+            disabled: reconnecting,
+            title: '按当前配置重新发现端点并连接（不改任何配置）',
+            onClick: doReconnect,
+          },
+          reconnecting ? '重连中…' : '重连',
+        ),
       )
 
       const seen = new Set()
@@ -345,7 +395,15 @@ window.__ModuleLoader__.load({
         statusNode,
         blocks,
         message
-          ? h('div', { className: `qqc-saveState ${message.kind === 'ok' ? 'ok' : 'err'}` }, message.text)
+          ? h(
+              'div',
+              {
+                className:
+                  'qqc-saveState ' +
+                  (message.kind === 'ok' ? 'ok' : message.kind === 'info' ? 'info' : 'err'),
+              },
+              message.text,
+            )
           : h('div', { className: 'qqc-saveState' }, ''),
         h('div', { className: 'qqc-note' }, `配置文件：${payload.settingsPath || '(未知)'}`),
       )

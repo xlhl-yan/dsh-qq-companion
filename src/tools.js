@@ -134,42 +134,48 @@ export function normalizeMessages(args) {
       list = [raw];
     }
   } else if (typeof raw === 'number' || typeof raw === 'boolean') {
-    // 有人会传 123 —— 当成字符串用比报错友好，但要说明
-    list = [String(raw)];
-    notes.push(`messages 是 ${typeof raw}，已转成字符串发送`);
+    // ⚠️ 拒绝，不转字符串。
+    //
+    // 2026-12-04 报告里的教训：`[object Object]` 之所以能发出去，就是因为
+    // 某一层对不该接受的值做了 String() 兜底 —— 结果是**静默的坏事**：
+    // ok:true、error:null、对方收到一串乱码，发送方以为成功了。
+    //
+    // 123 → "123" 是同一类问题的轻量版：看起来"无害地宽容了"，但调用方
+    // 永远学不会写对，而且像 0 / false 这种值转成字符串往往不是它想发的。
+    // **类型不对就明说，别猜。**
+    return {
+      ok: false,
+      error:
+        `messages 必须是字符串或字符串数组，收到的是 ${typeof raw}（${JSON.stringify(raw)}）。` +
+        '如果确实想发这个值，请自己写成字符串。',
+    };
   } else {
     return {
       ok: false,
       error:
-        `messages 类型不对（收到 ${Object.prototype.toString.call(raw)}）。` +
-        '应该是字符串（发一条）或字符串数组（连发多条）。',
+        `messages 必须是字符串或字符串数组，收到的是 ${Object.prototype.toString.call(raw)}。`,
     };
   }
 
-  // ③ 逐条校验：只留非空字符串，其它要报清楚是第几条
+  // ③ 逐条校验：**只接受非空字符串**，其它一律报错说清是第几条。
+  //
+  // 2026-12-04 报告原话：「`messages` 应该只接受 `string` 或 `string[]`，
+  // 其他一律拒绝，报错带上实际类型，绝不 `String()` 兜底。」
+  // 之前这里对数字/布尔做了转换、对带 text 字段的对象取了 text —— 都删了：
+  // 那和 `[object Object]` 是同一类"好心办坏事"，只是没那么明显。
   const messages = [];
   const bad = [];
   list.forEach((item, index) => {
-    if (typeof item === 'string') {
-      if (item.trim() === '') bad.push(`第 ${index + 1} 条是空字符串`);
-      else messages.push(item);
+    if (typeof item !== 'string') {
+      bad.push(
+        `第 ${index + 1} 条不是字符串（收到 ${Object.prototype.toString.call(item)}）`,
+      );
       return;
     }
-    if (typeof item === 'number' || typeof item === 'boolean') {
-      messages.push(String(item));
-      notes.push(`第 ${index + 1} 条是 ${typeof item}，已转成字符串`);
-      return;
-    }
-    if (item && typeof item === 'object' && typeof item.text === 'string') {
-      // 常见误用：把消息段对象塞进来了（{"type":"text","data":{"text":"..."}} 的变体）
-      if (item.text.trim() === '') bad.push(`第 ${index + 1} 条的 text 是空的`);
-      else {
-        messages.push(item.text);
-        notes.push(`第 ${index + 1} 条是对象，已取它的 text 字段`);
-      }
-      return;
-    }
-    bad.push(`第 ${index + 1} 条不是字符串（收到 ${Object.prototype.toString.call(item)}）`);
+    // 空串要拦：`sendText` 里 `if (!one) continue` 会静默跳过它，
+    // 结果是 ok:true 但少发了一条 —— 又是一处静默不一致。
+    if (item.trim() === '') bad.push(`第 ${index + 1} 条是空字符串`);
+    else messages.push(item);
   });
 
   if (bad.length > 0) {

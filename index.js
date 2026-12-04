@@ -549,6 +549,32 @@ function mountSettingsEndpoint(ctx, config, runtime, say) {
               return;
             }
             const body = await readBody(req);
+
+            // 动作类请求（不保存任何字段）：目前只有"手动重连"。
+            //
+            // 2026-12-04 用户需求：「启动 DSH 时 snowluma 连接失败，我没有重连的手段，
+            // 在配置页上面添加一个重连按钮」。
+            //
+            // 为什么需要它：`runtime.start()` 只在插件 apply 时跑一次。SnowLuma 起来得
+            // 比 DSH 晚一点（或者中途崩了又起），WS 就连不上；虽然有指数退避重连，
+            // 但那是在**连接已建立之后**断开才生效的，首次连不上时不会自己一直试。
+            // 以前只能重启整个 DSH。
+            if (body && body.action === 'reconnect') {
+              const result = await runtime.restart();
+              say(
+                result.ok
+                  ? `↻ 手动重连成功 · 账号 ${result.selfId ?? '未知'}`
+                  : `↻ 手动重连失败：${result.error ?? '未知原因'}`,
+              );
+              sendJson(res, 200, {
+                ...(await buildPayload()),
+                action: 'reconnect',
+                reconnected: result.ok === true,
+                reconnectError: result.ok ? '' : String(result.error ?? '未知原因'),
+              });
+              return;
+            }
+
             // bindingSessionId 是虚拟字段：落到 bindings[0].sessionId。
             // 数组没法用点号路径写进 overrides，所以这里整份 bindings 覆盖。
             if (Object.prototype.hasOwnProperty.call(body, 'bindingSessionId')) {
