@@ -30,6 +30,114 @@ function renderJson(_args, value) {
 }
 
 /**
+ * 宽容地把 `messages` 参数收成一个字符串数组 —— **写错了要能指出错在哪**。
+ *
+ * 2026-12-04 用户报：「模型调用参数老写错，一写错对话就断了」。
+ *
+ * 原来这一行是：
+ * ```js
+ * const messages = Array.isArray(args?.messages) ? args.messages : [args?.messages ?? ''];
+ * ```
+ * 参数名写成 `message`（单数）时 `args.messages` 是 `undefined` → 变成 `['']` →
+ * `sendText` 里 `if (!one) continue` 把它跳过 → 返回 `{ok:false, sent:[]}`，
+ * **而且没有任何 error**。模型只看到"发送失败"，不知道是参数名写错了，
+ * 于是要么重试同样的错，要么放弃 —— 对话就这么断了。
+ *
+ * 所以这里做三件事：
+ *   ① 认几个常见别名（`message` / `text` / `content` / `msgs`）
+ *   ② 逐条校验类型，非字符串（数字、对象、null）要**明确说**是哪一条
+ *   ③ 什么都不合法时返回可操作的报错，告诉模型应该怎么写
+ *
+ * @param {object} args - 工具收到的原始参数
+ * @returns {{ ok: true, messages: string[], notes: string[] } | { ok: false, error: string }}
+ */
+export function normalizeMessages(args) {
+  const notes = [];
+
+  // ① 先看 messages，没有就挨个试常见别名
+  let raw = args?.messages;
+  if (raw === undefined || raw === null) {
+    for (const alias of ['message', 'text', 'content', 'msgs', 'msg']) {
+      if (args?.[alias] !== undefined && args?.[alias] !== null) {
+        raw = args[alias];
+        // 明确告诉模型"你用错了字段名，我帮你按 message 处理了" ——
+        // 沉默地接受只会让它一直写错。
+        notes.push(`参数名写成了 "${alias}"，已按 messages 处理（正确字段名是 messages）`);
+        break;
+      }
+    }
+  }
+
+  if (raw === undefined || raw === null) {
+    return {
+      ok: false,
+      error:
+        '缺少 messages 参数。正确写法：{"key":"private:123456","messages":"一句话"} ' +
+        '或 {"key":"private:123456","messages":["第一句","第二句"]}',
+    };
+  }
+
+  // ② 统一成数组（字符串 = 单条；数组 = 连发）
+  let list;
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (typeof raw === 'string') {
+    list = [raw];
+  } else if (typeof raw === 'number' || typeof raw === 'boolean') {
+    // 有人会传 123 —— 当成字符串用比报错友好，但要说明
+    list = [String(raw)];
+    notes.push(`messages 是 ${typeof raw}，已转成字符串发送`);
+  } else {
+    return {
+      ok: false,
+      error:
+        `messages 类型不对（收到 ${Object.prototype.toString.call(raw)}）。` +
+        '应该是字符串（发一条）或字符串数组（连发多条）。',
+    };
+  }
+
+  // ③ 逐条校验：只留非空字符串，其它要报清楚是第几条
+  const messages = [];
+  const bad = [];
+  list.forEach((item, index) => {
+    if (typeof item === 'string') {
+      if (item.trim() === '') bad.push(`第 ${index + 1} 条是空字符串`);
+      else messages.push(item);
+      return;
+    }
+    if (typeof item === 'number' || typeof item === 'boolean') {
+      messages.push(String(item));
+      notes.push(`第 ${index + 1} 条是 ${typeof item}，已转成字符串`);
+      return;
+    }
+    if (item && typeof item === 'object' && typeof item.text === 'string') {
+      // 常见误用：把消息段对象塞进来了（{"type":"text","data":{"text":"..."}} 的变体）
+      if (item.text.trim() === '') bad.push(`第 ${index + 1} 条的 text 是空的`);
+      else {
+        messages.push(item.text);
+        notes.push(`第 ${index + 1} 条是对象，已取它的 text 字段`);
+      }
+      return;
+    }
+    bad.push(`第 ${index + 1} 条不是字符串（收到 ${Object.prototype.toString.call(item)}）`);
+  });
+
+  if (bad.length > 0) {
+    return {
+      ok: false,
+      error:
+        `messages 里有 ${bad.length} 条不合法：${bad.join('；')}。` +
+        '数组的每个元素都应该是非空字符串，例如 ["第一句","第二句"]。',
+    };
+  }
+  if (messages.length === 0) {
+    return { ok: false, error: 'messages 是空数组，没有可发送的内容。' };
+  }
+
+  return { ok: true, messages, notes };
+}
+
+/**
  * @param {import('./runtime.js').QQCompanionRuntime} runtime
  * @returns {Array<object>} 可直接交给 ctx.tools.register() 的 ToolDefinition 数组
  */
@@ -38,9 +146,10 @@ export function createQQTools(runtime) {
     {
       name: 'qq_send_message',
       description:
-        '在 QQ 里发消息。这是唯一能把话发到 QQ 的方式 —— 你的文本输出不会自动发出去。' +
-        '**想连发几句就传数组**（一次调用发多条，对方看到多个气泡，比连续调用多次更像真人）；' +
-        '只发一句就传字符串。不要用空格在一个元素里假装停顿 —— 那是假分条。' +
+        '在 QQ 里发消息。这是唯一能把话发到 QQ 的方式 —— 你的文本输出不会自动发出去。\n' +
+        '**参数名就是 `messages`（复数）**：只发一句传字符串 `"你好"`，' +
+        '想连发几句传数组 `["第一句","第二句"]`（对方看到多个气泡，比连续调用多次更像真人）。\n' +
+        '不要用空格在一个元素里假装停顿 —— 那是假分条；也不要把几句话拼成一个元素。\n' +
         '返回值里 ok 表示「全部成功」，要看每一条的结果用 sent。',
       parameters: {
         type: 'object',
@@ -70,6 +179,8 @@ export function createQQTools(runtime) {
             sent: { type: 'array', items: { type: 'object' } },
             sentCount: { type: 'number' },
             failedCount: { type: 'number' },
+            // 参数被自动纠正过时的说明（比如字段名写成了 message）
+            note: { type: 'string' },
             error: { type: 'string' },
           },
         },
@@ -77,19 +188,38 @@ export function createQQTools(runtime) {
       },
       async execute(args) {
         const key = String(args?.key ?? '');
-        const messages = Array.isArray(args?.messages) ? args.messages : [args?.messages ?? ''];
         if (!/^(group|private):\d+$/.test(key)) {
-          return { ok: false, error: `key 形状不合法：${key}` };
+          // 把错误说清楚：模型常常传 private:123 之外的东西（漏冒号、用 QQ 号直接当 key）
+          return {
+            ok: false,
+            sent: [],
+            sentCount: 0,
+            failedCount: 0,
+            error:
+              `key 形状不合法：${JSON.stringify(key)}。` +
+              '应该是 "private:12345678" 或 "group:12345678"（冒号前后不能有空格）。',
+          };
         }
-        const result = await runtime.send(key, messages, { delayMs: args?.delayMs });
+
+        // 先校验参数再动手。写错了要**明确告诉模型错在哪**，而不是发一条空消息
+        // 然后返回一个没有原因的 ok:false —— 那会让它重试同样的错，对话就断了。
+        const checked = normalizeMessages(args);
+        if (!checked.ok) {
+          return { ok: false, sent: [], sentCount: 0, failedCount: 0, error: checked.error };
+        }
+
+        const result = await runtime.send(key, checked.messages, { delayMs: args?.delayMs });
         // 把「部分成功」摊平到顶层：ok 只代表全部成功，模型需要知道发出去几条、
         // 失败几条 —— 否则只看到 ok:false 会以为整批都没发出去。
         const sent = result.sent ?? [];
+        // 参数被自动纠正过（比如字段名写错）就带上说明，让模型下次写对
+        const note = checked.notes.length > 0 ? checked.notes.join('；') : '';
         return {
           ok: result.ok,
           sent,
           sentCount: sent.filter((one) => one.ok).length,
           failedCount: sent.filter((one) => !one.ok).length,
+          ...(note !== '' ? { note } : {}),
           ...(result.error ? { error: result.error } : {}),
         };
       },
