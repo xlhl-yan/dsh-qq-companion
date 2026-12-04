@@ -212,6 +212,40 @@ window.__ModuleLoader__.load({
         })
       }
 
+      // 手动重连（状态行的按钮用）。
+      //
+      // ⚠️ 这两个 hook **必须在这里**，不能挪到下面 statusNode 附近：
+      // 下面有 `if (!payload) return ...` 和 `if (fatal) return ...` 两处提前返回，
+      // hook 放在它们之后就会变成"第一次渲染没执行、第二次渲染执行了" ——
+      // React 的 hooks 规则要求每次渲染的**数量和顺序完全一致**，违反后
+      // 直接抛错并卸载整棵组件树，表现就是**配置页整块变空白**（而且控制台可能没输出）。
+      // 2026-12-04 就是这么踩的。
+      const [reconnecting, setReconnecting] = React.useState(false)
+      const doReconnect = React.useCallback(async () => {
+        if (reconnecting) return
+        setReconnecting(true)
+        setMessage({ kind: 'info', text: '正在重连…' })
+        try {
+          const res = await fetch(CONFIG_ROUTE, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'reconnect' }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`)
+          setPayload(data)
+          if (data.reconnected) {
+            setMessage({ kind: 'ok', text: '重连成功' })
+          } else {
+            setMessage({ kind: 'err', text: `重连失败：${data.reconnectError || '未知原因'}` })
+          }
+        } catch (error) {
+          setMessage({ kind: 'err', text: `重连失败：${String(error?.message ?? error)}` })
+        } finally {
+          setReconnecting(false)
+        }
+      }, [reconnecting])
+
       if (fatal) {
         return h(
           'div',
@@ -260,40 +294,6 @@ window.__ModuleLoader__.load({
       const statusText = statusOk
         ? `协议端已连接${status.ws ? `（WS ${status.ws}）` : ''}${status.online === false ? ' · QQ 未在线' : ''}`
         : `未连接：${status.error || '协议端点未就绪'}`
-
-      // 手动重连。
-      //
-      // 2026-12-04 用户需求：启动 DSH 时 SnowLuma 连接失败就没有补救手段，只能重启整个 DSH。
-      // 场景很常见：SnowLuma 比 DSH 起得晚，或者中途崩了又起来 —— WS 首次连不上时
-      // 不会自己一直重试（指数退避只管"连上之后又断开"）。
-      //
-      // 按钮**只调一个 POST action，不改任何配置**，所以放状态行旁边最顺手：
-      // 看到红点就在它旁边点一下。
-      const [reconnecting, setReconnecting] = React.useState(false)
-      const doReconnect = React.useCallback(async () => {
-        if (reconnecting) return
-        setReconnecting(true)
-        setMessage({ kind: 'info', text: '正在重连…' })
-        try {
-          const res = await fetch(CONFIG_ROUTE, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ action: 'reconnect' }),
-          })
-          const data = await res.json().catch(() => ({}))
-          if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`)
-          setPayload(data)
-          if (data.reconnected) {
-            setMessage({ kind: 'ok', text: '重连成功' })
-          } else {
-            setMessage({ kind: 'err', text: `重连失败：${data.reconnectError || '未知原因'}` })
-          }
-        } catch (error) {
-          setMessage({ kind: 'err', text: `重连失败：${String(error?.message ?? error)}` })
-        } finally {
-          setReconnecting(false)
-        }
-      }, [reconnecting])
 
       const statusNode = h(
         'div',
