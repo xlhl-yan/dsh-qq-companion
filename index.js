@@ -193,6 +193,12 @@ export function apply(ctx, config = {}) {
   };
 
   /**
+   * 会话短 id。DSH 的 id 形如 `session-93e4d549-f910-...`，前 8 位全是
+   * `session-` —— 直接 slice(0,8) 会让所有会话在日志里长得一模一样。
+   */
+  const shortSid = (id) => String(id ?? '').replace(/^session-/, '').slice(0, 8) || '?';
+
+  /**
    * 修「重启后旧会话丢预设」—— DSH 恢复会话时不会重建预设绑定。
    *
    * 病历（2026-12-08 查实，日志证据）：
@@ -241,7 +247,7 @@ export function apply(ctx, config = {}) {
     try {
       await presets.recompose(agent.ctx, recorded);
     } catch (error) {
-      say(`✗ 预设补绑失败（${sessionId.slice(0, 8)} → ${recorded}）：${String(error?.message ?? error)}`);
+      say(`✗ 预设补绑失败（${shortSid(sessionId)} → ${recorded}）：${String(error?.message ?? error)}`);
       return false;
     }
 
@@ -253,16 +259,19 @@ export function apply(ctx, config = {}) {
       after = undefined;
     }
     if (after === recorded) {
-      say(`✓ 已补绑预设 ${recorded}（${sessionId.slice(0, 8)}，重启后旧会话丢了绑定）`);
+      say(`✓ 已补绑预设 ${recorded}（${shortSid(sessionId)}，重启后旧会话丢了绑定）`);
       return true;
     }
-    say(`⚠️ 预设补绑返回了但没生效（${sessionId.slice(0, 8)} → ${recorded}，实际=${String(after)}）`);
+    say(`⚠️ 预设补绑返回了但没生效（${shortSid(sessionId)} → ${recorded}，实际=${String(after)}）`);
     return false;
   };
 
-  // 新建/恢复的 agent 都要试一次。延迟一点点，等 agent 自己的 setup 跑完 ——
-  // 正常情况下那时已经绑好了，我们只是"看一眼、没绑才补"。
-  const PRESET_CHECK_DELAY_MS = 1200;
+  // 新建/恢复的 agent 都要试一次。
+  //
+  // 延迟要小：唤醒投递几乎紧跟在 resume 之后，晚一步的话**恢复出来的第一轮**
+  // 用的还是缺工具的会话（实测 1.2 秒就晚于投递）。给一个 tick 让 agent 自己的
+  // setup 落定即可 —— created 触发时 setup 其实已经跑完（那时工具清单就有了）。
+  const PRESET_CHECK_DELAY_MS = 300;
   const boundKeyFor = (sessionId) => {
     const rows = Array.isArray(runtime.config.bindings) ? runtime.config.bindings : [];
     const hit = rows.find((row) => String(row?.sessionId ?? '').trim() === sessionId);
