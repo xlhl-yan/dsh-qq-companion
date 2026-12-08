@@ -35,39 +35,6 @@ export function humanAgo(timestampSeconds, nowMs = Date.now()) {
  * 之前这三个维度散在五处 if 里（抬头、历史提示、空历史、尾部、消息展开），
  * 每次加个场景要在五个地方对齐。
  */
-/**
- * 每条消息在提示里最多展示多少字。
- *
- * 2026-12-08 之前的策略是**完全不展开**（只报条数），为省 token。
- * 结果是模型必须主动调 `qq_wait_for_messages` 才看得到内容 —— 而它经常不调，
- * 于是用户发的消息等于石沉大海。省下的 token 换来的是"AI 不理人"。
- *
- * 现在改成带正文（截断）：模型不用调任何工具就能看到你在说什么，
- * 看到内容才谈得上"决定要不要停下"。代价是每次唤醒多几百字。
- */
-const PREVIEW_CHARS = 300;
-
-/** 一次最多展开几条。再多就提示用 get_unread 看全。 */
-const PREVIEW_COUNT = 5;
-
-/** 把消息列表渲染成带正文的几行。 */
-function previewLines(unread, now) {
-  const shown = unread.slice(-PREVIEW_COUNT);
-  const lines = shown.map((m, i) => {
-    const name = m.senderName || String(m.sender ?? '对方');
-    const text = String(m.text ?? '').replace(/\s+/g, ' ').trim();
-    const cut = text.length > PREVIEW_CHARS ? `${text.slice(0, PREVIEW_CHARS)}…（后略）` : text;
-    const stamp = formatStamp(new Date(m.time ?? now));
-    const extra = m.images?.length > 0 ? `［${m.images.length} 张图］` : '';
-    const rest = m.segments?.filter((s) => s !== 'text').join('/');
-    return `  ${i + 1}. [${stamp}] ${name}：${cut}${extra || (rest ? `［${rest}］` : '')}`;
-  });
-  if (unread.length > PREVIEW_COUNT) {
-    lines.unshift(`  （共 ${unread.length} 条，这里只展开最近 ${PREVIEW_COUNT} 条）`);
-  }
-  return lines;
-}
-
 const SCENES = {
   proactive: {
     title: () => '【主动苏醒】现在没有新消息 —— 这是定时的主动苏醒',
@@ -75,21 +42,21 @@ const SCENES = {
     tail: () => '想聊就用 qq_send_message；不想聊就什么都不调，安静结束这轮很正常。',
   },
   busy: {
-    title: (n) => `【QQ 新消息】**主人发来 ${n} 条** —— 你正在跑手上的任务`,
-    // 带上正文：模型不用调 wait 也能直接看到内容
-    lead: (unread, now) => previewLines(unread, now),
+    title: (n) => `【QQ 新消息】**老大发来 ${n} 条** —— 你正在跑手上的任务`,
+    lead: () => [
+      '（内容没展开 —— 调 qq_wait_for_messages 拉进来看，别猜）',
+      '⚠️ **每一步操作之前先看这 N 条**。老大主动发消息通常是有事找你，',
+      '不是"等我做完再说"。他如果说「停下」「别做了」，那就立刻停。',
+    ],
     tail: () =>
-      '**先看上面这几条再决定。** 主人主动发消息通常是有事找你，' +
-      '不是"等我做完再说"。如果只是句闲话、你手上正好两分钟就完事，可以先收尾；' +
-      '**但要停下来给个回应** —— 告诉他你在做什么、大概还要多久。\n' +
-      '真想看全文/标已读就用 qq_wait_for_messages 或 qq_get_unread_messages 加 qq_mark_read。',
+      '真要继续跑很久，先发一句告诉他你在做什么、大概还要多久 —— ' +
+      '别让他对着一个不吭声的 AI 干等。',
   },
   idle: {
-    title: (n) => `【QQ 新消息】**主人发来 ${n} 条**`,
-    lead: (unread, now) => previewLines(unread, now),
+    title: (n) => `【QQ 新消息】**老大发来 ${n} 条**`,
+    lead: () => ['（内容没展开 —— 第一件事就是调 qq_wait_for_messages 拉进来看）'],
     tail: () =>
-      '正文已经列在上面了（想拿结构化数据/图片路径用 qq_wait_for_messages）。' +
-      '回话用 qq_send_message；不回就 qq_mark_read 标记已读。',
+      '看清他说了什么再决定做什么；回话用 qq_send_message；不回就 qq_mark_read 标记已读。',
   },
 };
 
