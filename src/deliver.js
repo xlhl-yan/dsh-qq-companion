@@ -42,21 +42,17 @@ const SCENES = {
     tail: () => '想聊就用 qq_send_message；不想聊就什么都不调，安静结束这轮很正常。',
   },
   busy: {
-    title: (n) => `【QQ 新消息】**老大发来 ${n} 条** —— 你正在跑手上的任务`,
-    lead: () => [
-      '（内容没展开 —— 调 qq_wait_for_messages 拉进来看，别猜）',
-      '**先看这一次**，弄清他要什么，再决定要不要停。',
-    ],
+    title: (n) => `【QQ 新消息】有 ${n} 条新消息 —— 你正在跑手上的任务`,
+    lead: () => ['（内容没展开 —— 调 qq_wait_for_messages 拉进来看）'],
     tail: () =>
-      '之后不用反复 wait（没消息时会空等一整个超时，很浪费时间）—— ' +
-      '你继续干活、每次 qq_send_message 报进度时，返回值里会带出他新发来的消息，看那个就够。\n' +
-      '他如果说「停下」「别做了」，那就立刻停；要继续跑很久就先说一句还要多久，别让他干等。',
+      '看一眼他要什么再继续；之后不用反复等，qq_send_message 的返回值里会带出新消息。' +
+      '他说停下就停；要跑很久先说一句还要多久。',
   },
   idle: {
-    title: (n) => `【QQ 新消息】**老大发来 ${n} 条**`,
-    lead: () => ['（内容没展开 —— 第一件事就是调 qq_wait_for_messages 拉进来看）'],
+    title: (n) => `【QQ 新消息】有 ${n} 条新消息`,
+    lead: () => ['（内容没展开 —— 调 qq_wait_for_messages 拉进来看）'],
     tail: () =>
-      '看清他说了什么再决定做什么；回话用 qq_send_message；不回就 qq_mark_read 标记已读。',
+      '先调 qq_wait_for_messages 看消息内容；回话用 qq_send_message；不回就 qq_mark_read 标记已读。',
   },
 };
 
@@ -80,19 +76,15 @@ export function buildWakePrompt(runtime, key, reason, nowMs = Date.now(), busy =
   const proactive = reason === 'proactive';
   const scene = SCENES[proactive ? 'proactive' : busy ? 'busy' : 'idle'];
 
-  // 提示里带不带对话内容，2026-12-08 改过一次（这是第二次改，方向相反）：
-  //   · 2026-11-16 从"展开正文"改成"只报条数"，为省 token；
-  //   · 2026-12-08 又改回"带正文（截断）"—— 因为用户发现 AI 根本不调 wait，
-  //     "只报条数"等于让消息石沉大海。省 token 换来的是 AI 不理人，不划算。
-  //   · 主动苏醒仍然**不附 recent** —— 那段对话本来就在会话上下文里，
-  //     插件再从内存副本里捞一份是重复搬运（用户 2026-11-16 指出）。
+  // 提示里不带对话内容：新消息让模型自己用 qq_wait_for_messages 拉，
+  // 主动苏醒也不附 recent（那段对话本来就在会话上下文里，再捞一份是重复搬运）。
   const lines = [
     '【QQ消息】',
     `【当前时间 】：${formatStamp(now)} 【会话标识】：${key}`,
     scene.title(unread.length, lastSeq(unread)),
-    ...scene.lead(unread, now),
+    ...scene.lead(),
     '',
-    scene.tail(unread, now),
+    scene.tail(),
   ];
 
   return lines.join('\n');
