@@ -209,7 +209,9 @@ export function createQQTools(runtime) {
         '不要用空格在一个元素里假装停顿 —— 那是假分条；也不要把几句话拼成一个元素。\n' +
         '⚠️ **参数必须是合法 JSON**：字符串里的双引号写成 \\"、换行写成 \\n、反斜杠写成 \\\\。' +
         '引号一旦漏掉，整个调用会被框架丢弃 —— 那时**你不会收到任何返回值**，' +
-        '消息不会发出去，而你可能以为已经发了。',
+        '消息不会发出去，而你可能以为已经发了。\n' +
+        '**返回值里如果带 `unread`，那是对方已经发来、你还没看的内容** —— ' +
+        '发完话顺手看一眼再继续；不看也不会丢，下次 qq_wait_for_messages 照样拿得到。',
       parameters: {
         type: 'object',
         properties: {
@@ -249,6 +251,10 @@ export function createQQTools(runtime) {
             sent: { type: 'array', items: { type: 'object' } },
             sentCount: { type: 'number' },
             failedCount: { type: 'number' },
+            // 发消息时顺带带出的未读（只读，不消费 —— 仍算未读）
+            unread: { type: 'array', items: { type: 'object' } },
+            unreadCount: { type: 'number' },
+            unreadHint: { type: 'string' },
             // 参数被自动纠正过时的说明（比如字段名写成了 message）
             note: { type: 'string' },
             error: { type: 'string' },
@@ -283,15 +289,44 @@ export function createQQTools(runtime) {
         // 失败几条 —— 否则只看到 ok:false 会以为整批都没发出去。
         const sent = result.sent ?? [];
         // 参数被自动纠正过（比如字段名写错）就带上说明，让模型下次写对
-        const note = checked.notes.length > 0 ? checked.notes.join('；') : '';
+        const note = checked.notes.length > 0 ? checked.notes.join('；') : ''
+
+        // 发完顺手看一眼有没有**对方已经发来、但正文还没交到模型手上**的消息。
+        //
+        // 2026-12-08 用户：「AI 不看消息，他不是用 wait 就看不到」——
+        // 模型发完话就结束 turn，从不调 wait，对方回什么都停在 `ready` 里没人读。
+        // 所以 send 的返回值里顺带把它们带出来，模型至少有机会看到。
+        //
+        // ⚠️ **只读不消费**：不调 markDelivered，这些消息仍留在 `ready`。
+        // 理由是你定过的判据 ——「送达」是"内容真的到消费者手上了"，
+        // 而模型调 send 的意图是**发**不是**读**。这里一搬进 unconfirmed，
+        // 万一它没注意返回值，就变成"记成送达、实际没读"，又是一次静默不一致。
+        // 不搬的好处：没看也不丢，下次 wait / get_unread 照样拿得到。
+        const pending = runtime.unread(key)
+        // 积压很多时全塞进返回值太吵，截断并提示还有多少。
+        const MAX_INLINE = 10
+        const unreadInline = pending.slice(-MAX_INLINE)
+
         return {
           ok: result.ok,
           sent,
           sentCount: sent.filter((one) => one.ok).length,
           failedCount: sent.filter((one) => !one.ok).length,
+          // 只在真有未读时才带这两个字段，避免每条返回都拖着空数组
+          ...(pending.length > 0
+            ? {
+                unread: unreadInline,
+                unreadCount: pending.length,
+                unreadHint:
+                  pending.length > MAX_INLINE
+                    ? `你发消息期间对方又发来 ${pending.length} 条，这里只显示最近 ${MAX_INLINE} 条；` +
+                      '用 qq_get_unread_messages 看全部，处理完用 qq_mark_read 标已读'
+                    : '这是对方发来、你还没看的消息。处理完用 qq_mark_read 标已读',
+              }
+            : {}),
           ...(note !== '' ? { note } : {}),
           ...(result.error ? { error: result.error } : {}),
-        };
+        }
       },
     },
 
