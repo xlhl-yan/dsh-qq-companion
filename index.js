@@ -192,6 +192,96 @@ export function apply(ctx, config = {}) {
     }
   };
 
+  /**
+   * 修「重启后旧会话丢预设」—— DSH 恢复会话时不会重建预设绑定。
+   *
+   * 病历（2026-12-08 查实，日志证据）：
+   *   `[绑定状态] session=93e4d549 实际=null 记录="qq" header="qq" lastTurn=1282`
+   *   —— session projection 记着 qq，但 `composedPreset()` 返回 undefined。
+   *
+   * 卡在 DSH 的两处逻辑之间：
+   *   ① `reuseLive()`：`target === current` 就直接 return，**不 mount**；
+   *   ② `select()`：`boundary.lastTurn > 0` 就抛 `agent-preset/locked`，
+   *      而 reuseLive 又把这个 locked 静默 catch 掉。
+   * 结果：跑过 turn 的会话永远绑不回预设（工具少 26 个）。
+   *
+   * 这里的破法：**绕开 `select()`，直接用 `recompose()`** ——
+   * 它只做 `mount → bind`，没有 locked 检查；`bind` 仅在已绑过时才拒绝，
+   * 我们正是没绑上，所以能补。
+   *
+   * 只对本插件绑定的私聊会话动手，不碰别人的会话。
+   *
+   * @returns 是否真的修复了
+   */
+  const repairPresetBinding = async (sessionId) => {
+    const presets = ctx.get('agentPresets');
+    if (typeof presets?.recompose !== 'function') return false;
+
+    const agent = ctx.get('agents')?.get?.(sessionId);
+    if (!agent?.ctx || !agent?.session) return false;
+
+    // 已经绑着就别动（正常路径）
+    let composed;
+    try {
+      composed = presets.composedPreset?.(agent.ctx);
+    } catch {
+      return false;
+    }
+    if (typeof composed === 'string' && composed !== '') return false;
+
+    // 读 session 记录的预设 —— 没记录说明这会话本来就没选过，不归这里管
+    let recorded;
+    try {
+      recorded = presets.presetForSession?.(agent.session);
+    } catch {
+      return false;
+    }
+    if (typeof recorded !== 'string' || recorded === '') return false;
+
+    try {
+      await presets.recompose(agent.ctx, recorded);
+    } catch (error) {
+      say(`✗ 预设补绑失败（${sessionId.slice(0, 8)} → ${recorded}）：${String(error?.message ?? error)}`);
+      return false;
+    }
+
+    // 验证：recompose 没抛不等于真绑上了
+    let after;
+    try {
+      after = presets.composedPreset?.(agent.ctx);
+    } catch {
+      after = undefined;
+    }
+    if (after === recorded) {
+      say(`✓ 已补绑预设 ${recorded}（${sessionId.slice(0, 8)}，重启后旧会话丢了绑定）`);
+      return true;
+    }
+    say(`⚠️ 预设补绑返回了但没生效（${sessionId.slice(0, 8)} → ${recorded}，实际=${String(after)}）`);
+    return false;
+  };
+
+  // 新建/恢复的 agent 都要试一次。延迟一点点，等 agent 自己的 setup 跑完 ——
+  // 正常情况下那时已经绑好了，我们只是"看一眼、没绑才补"。
+  const PRESET_CHECK_DELAY_MS = 1200;
+  const boundKeyFor = (sessionId) => {
+    const rows = Array.isArray(runtime.config.bindings) ? runtime.config.bindings : [];
+    const hit = rows.find((row) => String(row?.sessionId ?? '').trim() === sessionId);
+    return hit === undefined ? '' : String(hit.key ?? '');
+  };
+  ctx.on('agent/created', ({ agent }) => {
+    if (disposed) return;
+    const sessionId = String(agent?.session?.header?.id ?? agent?.id ?? '');
+    if (sessionId === '') return;
+    // 只关心本插件绑定的会话
+    if (boundKeyFor(sessionId) === '') return;
+    const timer = setTimeout(() => {
+      repairPresetBinding(sessionId).catch((error) =>
+        say(`✗ 预设自检异常：${String(error?.message ?? error)}`),
+      );
+    }, PRESET_CHECK_DELAY_MS);
+    timer.unref?.();
+  });
+
   ctx.on('session/event', (session, event) => {
     if (disposed) return;
     try {
