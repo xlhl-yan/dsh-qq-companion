@@ -68,6 +68,34 @@ function formatStamp(now) {
   return `${mm}-${dd} ${hh}:${mi}`;
 }
 
+const WEEKDAY_CN = ['日', '一', '二', '三', '四', '五', '六'];
+
+/**
+ * 「周四·工作日」这样的一段 —— 让模型知道今天是什么日子。
+ *
+ * 为什么需要：同一天里"周五晚上"和"周三上午"该聊什么不一样，而原来只有
+ * `MM-DD HH:mm`，模型得自己算星期几；工作日/休息日更算不出来（有节假日和调休补班），
+ * 必须由插件告诉它。
+ *
+ * 数据来自 `runtime.workdayCalendar`（`src/workday.js`）的 `isWorkday()`，
+ * 返回 `{ workday, reason, authoritative }`。
+ * `authoritative === false` 表示**该年节假日数据缺失**、只能按星期几估 ——
+ * 这种要如实标「（估）」，否则模型会把猜的当确定的。
+ *
+ * 拿不到日历就只给星期几，**不编造工作日判断**。
+ */
+function formatDayInfo(runtime, now) {
+  const weekday = `周${WEEKDAY_CN[now.getDay()]}`;
+  try {
+    const verdict = runtime?.workdayCalendar?.isWorkday?.(now);
+    if (verdict === undefined || verdict === null) return weekday;
+    const label = verdict.workday === true ? '工作日' : '休息日';
+    return verdict.authoritative === false ? `${weekday}·${label}（估）` : `${weekday}·${label}`;
+  } catch {
+    return weekday;
+  }
+}
+
 const lastSeq = (list) => (list.length > 0 ? list[list.length - 1].seq : 0);
 
 export function buildWakePrompt(runtime, key, reason, nowMs = Date.now(), busy = false) {
@@ -80,7 +108,7 @@ export function buildWakePrompt(runtime, key, reason, nowMs = Date.now(), busy =
   // 主动苏醒也不附 recent（那段对话本来就在会话上下文里，再捞一份是重复搬运）。
   const lines = [
     '【QQ消息】',
-    `【当前时间 】：${formatStamp(now)} 【会话标识】：${key}`,
+    `【当前时间 】：${formatStamp(now)} ${formatDayInfo(runtime, now)} 【会话标识】：${key}`,
     scene.title(unread.length, lastSeq(unread)),
     ...scene.lead(),
     '',
