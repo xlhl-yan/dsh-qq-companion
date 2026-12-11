@@ -31,6 +31,14 @@ SnowLuma（QQ 协议端）  ←→  dsh-qq-companion（DSH 插件）
 
 **只做私聊**，群聊不支持（有意为之）。
 
+### 附带：`diagnostics/`
+
+同仓库里还有一个**独立插件** `dsh-agent-diagnostics`（`@local/dsh-agent-diagnostics`）——
+记录每个会话创建时的工具清单，专门用来抓「预设没挂上、工具静默少了一批」这类故障。
+
+它是通用的（对任何预设都生效），但**是为了查这个项目的「重启后丢预设工具」才写的**，
+所以代码放在这里统一版本控制。用法见 [`diagnostics/README.md`](diagnostics/README.md)。
+
 ---
 
 ## 安装
