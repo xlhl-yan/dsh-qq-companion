@@ -237,6 +237,9 @@ export async function sendText({ baseUrl, token, kind, target, text, delayMs = 0
       ok: result.ok,
       messageId: result.data?.message_id ?? null,
       error: result.error ?? null,
+      // 调用方靠它区分"连接挂了"和"业务拒绝"（对方把我删了之类）——
+      // 前者值得重连重试，后者重连一万次也没用。undefined 兜成 null。
+      httpStatus: result.httpStatus ?? null,
     });
   }
   // ok 是「全部成功」。连发时可能有前几条成功、后几条失败 ——

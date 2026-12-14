@@ -211,7 +211,10 @@ export function createQQTools(runtime) {
         '引号一旦漏掉，整个调用会被框架丢弃 —— 那时**你不会收到任何返回值**，' +
         '消息不会发出去，而你可能以为已经发了。\n' +
         '**返回值里如果带 `unread`，那是对方已经发来、你还没看的内容** —— ' +
-        '发完话顺手看一眼再继续；不看也不会丢，下次 qq_wait_for_messages 照样拿得到。',
+        '发完话顺手看一眼再继续；不看也不会丢，下次 qq_wait_for_messages 照样拿得到。\n' +
+        '**连接断了插件会自己重连并补发**（返回值里会带 `note` 说明），你不用管。' +
+        '如果它报「自动重连也失败」，说明协议端真没起来 —— **这时候别改用 MCP 发送**，' +
+        '那条路的编码会把中文发成乱码；直接告诉老大「协议端连不上，需要重启 SnowLuma」。',
       parameters: {
         type: 'object',
         properties: {
@@ -288,8 +291,11 @@ export function createQQTools(runtime) {
         // 把「部分成功」摊平到顶层：ok 只代表全部成功，模型需要知道发出去几条、
         // 失败几条 —— 否则只看到 ok:false 会以为整批都没发出去。
         const sent = result.sent ?? [];
-        // 参数被自动纠正过（比如字段名写错）就带上说明，让模型下次写对
-        const note = checked.notes.length > 0 ? checked.notes.join('；') : ''
+        // 参数被自动纠正过（比如字段名写错）就带上说明，让模型下次写对；
+        // 插件自动重连过也要说（`result.note`），否则模型不知道这次为什么慢。
+        const mergedNote = [checked.notes.join('；'), result.note ?? '']
+          .filter((one) => typeof one === 'string' && one !== '')
+          .join('；')
 
         // 顺带带出对方已经发来、但正文还没交给模型的消息。
         //
@@ -319,7 +325,11 @@ export function createQQTools(runtime) {
                     : '这是对方发来、你还没看的消息。处理完用 qq_mark_read 标已读',
               }
             : {}),
-          ...(note !== '' ? { note } : {}),
+          // note 有两个来源，合并成一条：
+          //   · checked.notes —— 参数被自动纠正（"参数名写成了 message"）
+          //   · result.note —— 连接坏了、插件自动重连后补发成功
+          // 只取前者会丢掉后者，模型就不知道"这次为什么慢了几秒"。
+          ...(mergedNote !== '' ? { note: mergedNote } : {}),
           ...(result.error ? { error: result.error } : {}),
         }
       },

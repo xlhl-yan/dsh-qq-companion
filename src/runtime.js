@@ -106,6 +106,14 @@ const BUSY_LEASE_MS = 15 * 60 * 1000;
  */
 const AI_DEFER_MAX_MINUTES = 12 * 60;
 
+/**
+ * 自动重连失败后的冷却。
+ *
+ * 没有它，SnowLuma 真没起来时**每一次 send 都会触发一次重连** —— 而 AI 在长任务里
+ * 可能一分钟发十条。冷却把"重连风暴"压成一个：失败后 10 秒内不再试。
+ */
+const RECONNECT_COOLDOWN_MS = 10_000;
+
 export class QQCompanionRuntime {
   constructor({ config = {}, log = () => {} } = {}) {
     this.config = config;
@@ -147,6 +155,8 @@ export class QQCompanionRuntime {
 
     /** 重连进行中标记：防止连点保存叠出两条 WS 连接。 */
     this.restarting = false;
+    /** 上次自动重连**失败**的时间戳，用于冷却（见 RECONNECT_COOLDOWN_MS）。0 = 没有失败记录。 */
+    this.reconnectFailedAt = 0;
     /** 主动苏醒的定时器句柄（stop() 里清）。 */
     this.pollTimer = null;
     /** key -> 缓冲期计时器（debounce）。收到消息重置，到期才唤醒。 */
@@ -1538,19 +1548,115 @@ export class QQCompanionRuntime {
   }
 
   /** 发消息（按会话 key 自动判断群/私聊）。 */
+  /**
+   * 这次失败是不是"连接坏了"——值得重连重试的那种。
+   *
+   * 用户 2026-12-14 的诉求：「有时候连接会莫名断掉，AI 连不上，只能依靠
+   * snowluma 的 mcp 进行发送，而 mcp 的编码导致发送的内容全是乱码」。
+   * 所以插件必须能自己修，别让 AI fallback 到那条坏路。
+   *
+   * **要区分两种失败**：
+   *   · 连接类（没端点 / fetch 抛错 / 401,403,5xx）→ 重连有意义
+   *   · 业务类（retcode 非 0，比如对方把我删了）→ **重连一万次也一样**，白费
+   */
+  #isConnectionFailure(result) {
+    if (result?.noEndpoint === true) return true;
+    const first = result?.sent?.[0];
+    if (first === undefined) return true; // 一条都没发出去 = 八成是连接问题
+    // httpStatus 为 null = `call()` 的 catch 分支 = 网络层直接失败
+    if (first.httpStatus === null) return true;
+    if (first.httpStatus === 401 || first.httpStatus === 403) return true;
+    if (first.httpStatus >= 500) return true;
+    return false;
+  }
+
+  /**
+   * 发送前/失败后确保连上 —— **全程由插件负责，AI 不需要知道**。
+   *
+   * 并发：多个 send 同时撞上断开时，只有第一个真去 restart，其余等它出结果。
+   * 冷却：重连失败后 10 秒内不再试，避免 SnowLuma 真没起来时被每个 send 轮番打。
+   */
+  async #ensureConnected() {
+    if (this.endpoint) return { ok: true };
+
+    // 别人正在重连 → 等它，别叠加第二条 WS
+    if (this.restarting) {
+      const waited = await this.#waitForEndpoint(6000);
+      return waited ? { ok: true } : { ok: false, error: '另一次重连仍在进行' };
+    }
+
+    const now = Date.now();
+    if (this.reconnectFailedAt > 0 && now - this.reconnectFailedAt < RECONNECT_COOLDOWN_MS) {
+      const left = Math.ceil((RECONNECT_COOLDOWN_MS - (now - this.reconnectFailedAt)) / 1000);
+      return { ok: false, error: `刚刚重连失败，${left}s 内不再重试` };
+    }
+
+    const result = await this.restart();
+
+    // `restart()` 自带并发保护：别人已经在重连时它返回「正在重连中，请稍候」。
+    // **那不是失败** —— 等它出结果就行。不处理的话，并发撞上断线的 send 会
+    // 全部报"重连失败"，而实际上第一条正在正常重连。
+    if (!result.ok && /正在重连中/.test(String(result.error ?? ''))) {
+      return (await this.#waitForEndpoint(6000))
+        ? { ok: true }
+        : { ok: false, error: '并发重连等待超时' };
+    }
+
+    this.reconnectFailedAt = result.ok ? 0 : Date.now();
+    return result;
+  }
+
+  /** 每 200ms 看一眼端点出来没，最多等 `ms`。 */
+  async #waitForEndpoint(ms) {
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (this.endpoint) return true;
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return this.endpoint !== null;
+  }
+
   async send(key, messages, options = {}) {
-    if (!this.endpoint) return { ok: false, error: '协议端点未就绪' };
-    const head = key.split(':')[0];
-    const target = key.split(':')[1];
-    const kind = head === 'group' ? 'group' : 'private';
-    const result = await sendText({
-      baseUrl: this.endpoint.baseUrl,
-      token: this.endpoint.token,
-      kind,
-      target,
-      text: messages,
-      delayMs: options.delayMs ?? 400,
-    });
+    const attempt = async () => {
+      if (!this.endpoint) return { ok: false, error: '协议端点未就绪', sent: [], noEndpoint: true };
+      const head = key.split(':')[0];
+      const target = key.split(':')[1];
+      const kind = head === 'group' ? 'group' : 'private';
+      return sendText({
+        baseUrl: this.endpoint.baseUrl,
+        token: this.endpoint.token,
+        kind,
+        target,
+        text: messages,
+        delayMs: options.delayMs ?? 400,
+      });
+    };
+
+    let result = await attempt();
+
+    // 连接坏了 → 自动重连一次再试。**AI 完全不需要知道这件事发生过**，
+    // 只会在返回值里看到一条 note（便于它理解为什么这次慢了几秒）。
+    if (!result.ok && this.#isConnectionFailure(result)) {
+      const firstError = result.error ?? result.sent?.[0]?.error ?? '连接失败';
+      const revived = await this.#ensureConnected();
+      if (revived.ok) {
+        this.log(`↻ 发送失败（${firstError}）→ 已重连，补发中…`);
+        result = await attempt();
+        if (result.ok) {
+          result = { ...result, note: `原连接不可用（${firstError}），已自动重连并补发成功` };
+          this.log(`✓ 重连后补发成功（${key}）`);
+        } else {
+          this.log(`✗ 重连后仍然失败：${result.error ?? '未知'}`);
+        }
+      } else {
+        this.log(`✗ 发送失败且重连不成：${revived.error}`);
+        result = {
+          ...result,
+          error: `${firstError}（自动重连也失败：${revived.error}）`,
+        };
+      }
+    }
+
     // 发出去什么就记什么 —— 聊天日志要有来有回，只记"收到"没法复盘。
     // 记在发送这一层（而不是监听 agent 输出）是因为：这才是**实际抵达 QQ 的内容**，
     // 不会把"AI 想说但没发"混进来。
